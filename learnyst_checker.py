@@ -727,10 +727,30 @@ def _is_learnyst(text, url=""):
 
 
 def _extract_school_id(text):
+    """Extract schoolId from HTML/JS. Prefers websites/(\d+) path, ignores 0."""
+    if not text:
+        return None
+
+    # 1) primary: Learnyst resource path websites/{school_id}
+    m = re.search(r'websites/(\d+)', text, re.I)
+    if m:
+        sid = m.group(1)
+        if sid != "0":
+            return sid
+
+    # 2) fallback: schoolId fields
     for pat in _SCHOOL_ID_PATTERNS:
-        m = pat.search(text or "")
+        m = pat.search(text)
         if m:
-            return m.group(1)
+            sid = m.group(1)
+            if sid and sid != "0":
+                return sid
+
+    # 3) last resort: learnyst string followed by a number
+    m = re.search(r'learnyst[^"\']{0,80}schoolId["\']?\s*[:=]\s*["\']?(\d+)', text, re.I)
+    if m and m.group(1) != "0":
+        return m.group(1)
+
     return None
 
 
