@@ -1,0 +1,19 @@
+{
+  "name": "learnyst-checker-bot",
+  "description": "Learnyst/AlgoCamp checker (free playwright captcha)",
+  "keywords": ["telegram", "bot", "learnyst"],
+  "env": {
+    "BOT_TOKEN": { "description": "Telegram bot token", "required": true },
+    "ALLOWED_USER_IDS": { "description": "Comma-separated IDs (empty=open)", "required": false, "value": "" },
+    "CAPTCHA_SERVICE": { "description": "browser (free) | capsolver | twocaptcha", "required": true, "value": "browser" },
+    "SITE_URL": { "description": "Learnyst site to check", "required": true, "value": "https://courses.algocamp.io" },
+    "THREADS": { "description": "Worker threads (browser forces 1)", "required": false, "value": "1" }
+  },
+  "formation": {
+    "worker": { "quantity": 1, "size": "standard-1x" }
+  },
+  "buildpacks": [
+    { "url": "https://github.com/playwright-community/heroku-buildpack-playwright.git" },
+    { "url": "heroku/python" }
+  ]
+}
