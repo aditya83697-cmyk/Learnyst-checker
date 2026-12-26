@@ -277,36 +277,55 @@ def solve_browser(site_url, site_key, action, headless=True, timeout=60, proxy=N
             browser = p.chromium.launch(**launch_kwargs)
             try:
                 page = browser.new_page()
-                page.goto(site_url, wait_until="domcontentloaded", timeout=timeout * 1000)
-                page.evaluate(
-                    """(key) => {
-                        if (!window.grecaptcha) {
-                            const s = document.createElement('script');
-                            s.src = 'https://www.google.com/recaptcha/api.js?render=' + key;
-                            s.async = true;
-                            document.head.appendChild(s);
-                        }
-                    }""",
-                    site_key,
-                )
-                page.wait_for_function(
-                    "typeof grecaptcha !== 'undefined' && typeof grecaptcha.execute === 'function'",
-                    timeout=15000,
-                )
-                token = page.evaluate(
-                    """(args) => new Promise((resolve, reject) => {
-                        try {
-                            grecaptcha.ready(() => {
-                                grecaptcha.execute(args.key, {action: args.action})
-                                    .then(resolve).catch(reject);
-                            });
-                        } catch (e) { reject(e); }
-                    })""",
-                    {"key": site_key, "action": action},
-                )
-                if token:
-                    return token, None
-                return None, "browser returned empty recaptcha token"
+                # load login page and wait for client-side redirects to settle
+                page.goto(site_url, wait_until="networkidle", timeout=timeout * 1000)
+                try:
+                    page.wait_for_load_state("networkidle", timeout=10000)
+                except Exception:
+                    pass
+
+                last_err = None
+                for attempt in range(3):
+                    try:
+                        page.evaluate(
+                            """(key) => {
+                                if (!window.grecaptcha) {
+                                    const s = document.createElement('script');
+                                    s.src = 'https://www.google.com/recaptcha/api.js?render=' + key;
+                                    s.async = true;
+                                    document.head.appendChild(s);
+                                }
+                            }""",
+                            site_key,
+                        )
+                        page.wait_for_function(
+                            "typeof grecaptcha !== 'undefined' && typeof grecaptcha.execute === 'function'",
+                            timeout=15000,
+                        )
+                        token = page.evaluate(
+                            """(args) => new Promise((resolve, reject) => {
+                                try {
+                                    grecaptcha.ready(() => {
+                                        grecaptcha.execute(args.key, {action: args.action})
+                                            .then(resolve).catch(reject);
+                                    });
+                                } catch (e) { reject(e); }
+                            })""",
+                            {"key": site_key, "action": action},
+                        )
+                        if token:
+                            return token, None
+                        last_err = "browser returned empty recaptcha token"
+                    except Exception as e:
+                        last_err = repr(e)
+                        # navigation destroyed context — wait for load then retry
+                        try:
+                            page.wait_for_load_state("networkidle", timeout=10000)
+                        except Exception:
+                            pass
+                        time.sleep(1)
+                        continue
+                return None, "browser solve error: %r" % last_err
             finally:
                 browser.close()
     except Exception as e:
