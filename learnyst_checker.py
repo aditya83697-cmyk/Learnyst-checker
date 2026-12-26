@@ -2,7 +2,7 @@
 # -*- coding: utf-8 -*-
 """
 Learnyst universal account checker (Python 3, stdlib only — no pip deps).
-Works with ANY Learnyst-powered site. Returns enrollment expiry when available.
+Works with ANY Learnyst-powered site. Returns enrollment expiry + expired flag.
 """
 
 import argparse
@@ -277,7 +277,6 @@ def solve_browser(site_url, site_key, action, headless=True, timeout=60, proxy=N
             browser = p.chromium.launch(**launch_kwargs)
             try:
                 page = browser.new_page()
-                # load login page and wait for client-side redirects to settle
                 page.goto(site_url, wait_until="networkidle", timeout=timeout * 1000)
                 try:
                     page.wait_for_load_state("networkidle", timeout=10000)
@@ -318,7 +317,6 @@ def solve_browser(site_url, site_key, action, headless=True, timeout=60, proxy=N
                         last_err = "browser returned empty recaptcha token"
                     except Exception as e:
                         last_err = repr(e)
-                        # navigation destroyed context — wait for load then retry
                         try:
                             page.wait_for_load_state("networkidle", timeout=10000)
                         except Exception:
@@ -518,18 +516,30 @@ def _resolve_expiry_field(token, school_id, proxy, timeout, verify, origin, refe
     with _expiry_lock:
         if school_id in _expiry_fields:
             return _expiry_fields[school_id]
+
+    # baseline: query WITHOUT any expiry field first
+    baseline_nodes, baseline_err = _query_enrollments(
+        token, school_id, proxy, timeout, verify, origin, referer, None)
+    if baseline_err or not baseline_nodes:
+        with _expiry_lock:
+            _expiry_fields[school_id] = ""
+        return ""
+
+    baseline_count = len(baseline_nodes)
     chosen = ""
     for cand in _EXPIRY_CANDIDATES:
         nodes, err = _query_enrollments(token, school_id, proxy, timeout, verify,
                                         origin, referer, cand)
-        if err is None:
+        if err is not None:
+            low = err.lower()
+            if ("cannot query field" in low or "unknown field" in low
+                    or "unknown argument" in low):
+                continue
+            break
+        if nodes is not None and len(nodes) >= baseline_count:
             chosen = cand
             break
-        low = err.lower()
-        if "cannot query field" in low or "unknown field" in low or "unknown argument" in low:
-            continue
-        chosen = ""
-        break
+
     with _expiry_lock:
         _expiry_fields[school_id] = chosen
     return chosen
@@ -575,6 +585,34 @@ def do_products(token, school_id, ids, proxy, timeout, verify=True,
     return out
 
 
+def _is_expired(expiry_str):
+    if not expiry_str:
+        return False
+    s = str(expiry_str).strip()
+    if not s:
+        return False
+    try:
+        from datetime import datetime, timezone
+        iso = s.replace("Z", "+00:00")
+        try:
+            dt = datetime.fromisoformat(iso)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            return dt < datetime.now(timezone.utc)
+        except Exception:
+            pass
+        for fmt in ("%Y-%m-%d", "%d-%m-%Y", "%d/%m/%Y", "%Y/%m/%d",
+                    "%B %d, %Y", "%b %d, %Y", "%d %b %Y", "%d %B %Y"):
+            try:
+                dt = datetime.strptime(s[:20].strip(), fmt)
+                return dt < datetime.now()
+            except Exception:
+                continue
+    except Exception:
+        pass
+    return False
+
+
 def do_enrolled_courses_detailed(token, school_id, proxy, timeout, verify=True,
                                  origin=None, referer=None):
     enrolls = do_enrollments(token, school_id, proxy, timeout, verify, origin, referer)
@@ -601,8 +639,12 @@ def do_enrolled_courses_detailed(token, school_id, proxy, timeout, verify=True,
                 if n.get(cand):
                     expiry = n.get(cand)
                     break
-        out.append({"productId": pid, "title": title,
-                    "expiry": str(expiry) if expiry else None})
+        out.append({
+            "productId": pid,
+            "title": title,
+            "expiry": str(expiry) if expiry else None,
+            "expired": _is_expired(expiry) if expiry else False,
+        })
     return out
 
 
@@ -612,6 +654,62 @@ def do_enrolled_courses(token, school_id, proxy, timeout, verify=True,
                                             verify, origin, referer)
     titles = [d["title"] for d in detailed]
     return titles, detailed
+
+
+def enrolled_debug(token, school_id, proxy, timeout, verify=True, origin=None, referer=None):
+    """Verbose enrollment lookup — for /test debug."""
+    nodes_none, err_none = _query_enrollments(token, school_id, proxy, timeout,
+                                              verify, origin, referer, None)
+
+    field = _resolve_expiry_field(token, school_id, proxy, timeout, verify,
+                                  origin, referer)
+
+    nodes, err = _query_enrollments(token, school_id, proxy, timeout, verify,
+                                    origin, referer, field or None)
+    if err and not field:
+        return {"nodes": [], "err": err or err_none,
+                "field": field, "note": "all enrollment queries failed"}
+
+    nodes = nodes or []
+    product_ids = []
+    for n in nodes:
+        pid = str(n.get("productId") or "").strip()
+        if pid.isdigit():
+            product_ids.append(int(pid))
+
+    if not product_ids:
+        return {"nodes": nodes, "err": None, "field": field,
+                "product_ids": [], "products": [], "products_err": None,
+                "note": "enrollment nodes have no numeric productId",
+                "baseline_count": len(nodes_none or []),
+                "baseline_err": err_none}
+
+    headers = base_headers(origin, referer)
+    headers["authorization"] = "Bearer " + token
+    payload = {
+        "operationName": "ListProducts",
+        "variables": {},
+        "extensions": {"clientLibrary": {"name": "@apollo/client", "version": "4.0.4"}},
+        "query": build_products_query(school_id, product_ids),
+    }
+    status, text = http_post_json(API, headers, payload, proxy, timeout, verify)
+    data = parse_json(text)
+    products = []
+    products_err = None
+    if data is None:
+        products_err = "no json: %s" % (text or "")[:160]
+    elif data.get("errors"):
+        products_err = gql_error_message(data)
+    else:
+        pnodes = ((data.get("data") or {}).get("listLearnerProducts") or {}).get("nodes") or []
+        products = [{"id": str(n.get("id")), "title": str(n.get("title") or "")}
+                    for n in pnodes if isinstance(n, dict)]
+
+    return {"nodes": nodes, "err": None, "field": field,
+            "product_ids": product_ids, "products": products,
+            "products_err": products_err,
+            "baseline_count": len(nodes_none or []),
+            "baseline_err": err_none}
 
 
 def parse_combo(line):
@@ -1039,7 +1137,7 @@ def main():
                             token, args.school_id, args.proxy, args.timeout,
                             args.verify, origin, referer)
                         courses = [d["title"] for d in detailed]
-                        expiry_map = {d["title"]: d.get("expiry") for d in detailed}
+                        expiry_map = {d["title"]: (d.get("expiry"), d.get("expired")) for d in detailed}
                         course_label = "enrolled"
                     name = info.get("name") or ""
                     with lock:
@@ -1052,8 +1150,9 @@ def main():
                         if expiry_map:
                             items = []
                             for t in courses:
-                                exp = expiry_map.get(t)
-                                items.append("%s [expires: %s]" % (t, exp or "N/A"))
+                                exp, is_exp = expiry_map.get(t, (None, False))
+                                tag = " EXPIRED" if is_exp else ""
+                                items.append("%s [expires: %s%s]" % (t, exp or "N/A", tag))
                             line += "\n      %s(%d): %s" % (course_label, len(courses),
                                                             ", ".join(items))
                         else:
